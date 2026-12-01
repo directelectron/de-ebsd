@@ -349,14 +349,18 @@ FIT_MAX_STEP = 3e-2
 #: Each step falls short of a large strain, though: on a 10 kV Si0.81Ge0.19
 #: layer (2026-11-30, 128 x 128, 0.773% along its growth axis against the far
 #: Si, converged) ten passes of a whole step read 0.657%, forty 0.773%. With
-#: :data:`STRAIN_LINE_SEARCH` the passes stop when they converge: twenty and
-#: forty read the same, ten 0.772%. The search cost about 1.8 times the ten
-#: plain passes' time per scan point, indexing included.
+#: a line search (:data:`STRAIN_TOLERANCE`) the passes stop when they converge: twenty and
+#: forty read the same, ten 0.772%. Four trial multiples a pass cost about 1.8
+#: times the ten plain passes' time per scan point, indexing included; the
+#: parabola (:data:`STRAIN_TOLERANCE`) reached the same scores (within 1.5e-6)
+#: and strains (within 2.4e-4 on single points, the score's flat top at 128 x
+#: 128) in 0.6 times the four multiples' time.
 STRAIN_SCHEDULE: tuple[tuple[bool, float], ...] = ((False, 1.0),) * 20
-#: The multiples of each of :data:`STRAIN_SCHEDULE`'s full-resolution steps a
-#: pass tries, keeping the best that beats where it stands
-#: (:func:`~de_ebsd.index._kernels.fit_passes`); empty, none.
-STRAIN_LINE_SEARCH: tuple[float, ...] = (1.0, 2.0, 8.0, 32.0)
+#: Each of :data:`STRAIN_SCHEDULE`'s passes moves along its step to the peak of
+#: a parabola through the score, its slope and one trial (the kernel's line
+#: search, :func:`~de_ebsd.index._kernels.fit_passes`), and the fit stops when a
+#: move would change the eight numbers by less than this.
+STRAIN_TOLERANCE = 3e-6
 #: The largest change one of :data:`STRAIN_SCHEDULE`'s passes may make, as
 #: :data:`FIT_MAX_STEP`: with 1e-2 or 5e-3 the same passes fell further short.
 STRAIN_MAX_STEP = FIT_MAX_STEP
@@ -444,7 +448,9 @@ def _fit_passes(
         gradients=None if strain else _texture_gradients(indexer.texture),
         strain=strain,
         threads=_kernels.FIT_STRAIN_THREADS if strain else _kernels.FIT_THREADS,
-        multiples=STRAIN_LINE_SEARCH if strain else (),
+        multiples=(1.0,) if strain else (),
+        parabola=strain,
+        tolerance=STRAIN_TOLERANCE,
         out=out,
     )
 

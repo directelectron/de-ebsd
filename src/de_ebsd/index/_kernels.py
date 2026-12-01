@@ -1512,10 +1512,12 @@ MAX_LEVELS, MAX_MULTIPLES = 8, 4
 #: The most warps a block of :func:`fit_passes` has (MAX_FIT_WARPS in the source).
 MAX_FIT_WARPS = 8
 #: Threads per block of :func:`fit_passes` with the strains, whose 72 sums a
-#: thread holds where the orientation fit's hold 22. On a Titan X, ten passes over
-#: 1024 patterns of 128 x 128 took 9.4 ms per 256 at 64 threads, 10.6 at 128 and
-#: 13.8 at 256.
-FIT_STRAIN_THREADS = 64
+#: thread holds where the orientation fit's hold 22. With the texture read as a
+#: flat array 64 were fastest; read as a :class:`TextureArray` 256 are, on a Titan
+#: X (Pascal): the simulated strain fit of 128 x 128 SiGe patterns, indexing
+#: included, took 271 ms per 128 at 64, 234 at 128 and 223 at 256, and the
+#: reference fit at 1024 9 ms or more a pattern at 64, 5.1 at 128 and 4.0 at 256.
+FIT_STRAIN_THREADS = 256
 
 
 def available(device) -> bool:

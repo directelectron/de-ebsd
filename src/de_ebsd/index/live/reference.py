@@ -47,7 +47,8 @@ cross-correlation. Each pattern is fitted to the flat top of its score: a
 change in the order its sums are added (threads, batch) moved single points by
 up to 1e-4 and the layer's median by 3e-5. On a Titan X (Pascal) a pattern took
 4 ms at 1024, from 20 ms with the texture read as a flat array and four
-multiples of each step tried (:data:`FIT_THREADS`, :data:`FIT_BATCH`).
+multiples of each step tried
+(:data:`~de_ebsd.index._kernels.FIT_STRAIN_THREADS`, :data:`FIT_BATCH`).
 """
 
 from __future__ import annotations
@@ -106,12 +107,6 @@ PASSES = 60
 #: tolerance at the coarser sizes only hands the finest a worse start: its fit
 #: then ran longer and ended up to 6e-4 away on single points.
 TOLERANCE = 3e-6
-
-#: Threads per block of the fit, one block per pattern: more than the master
-#: fit's (:data:`~de_ebsd.index._kernels.FIT_STRAIN_THREADS`), whose patterns are
-#: small. At 1024, 128 patterns a launch, 256 threads took 4.0 ms a pattern, 128
-#: threads 5.1 and 64 threads 8 to 15.
-FIT_THREADS = 256
 
 #: The smallest side the fit starts from: :class:`StrainReference` fits at it,
 #: then at each doubling up to its own shape, each from the last one's fit. A
@@ -450,7 +445,7 @@ class StrainReference:
             # at a lower score, on the SiGe layer
             gradients=None,
             strain=True,
-            threads=FIT_THREADS,
+            threads=_kernels.FIT_STRAIN_THREADS,
             multiples=(1.0,),
             parabola=True,
             tolerance=TOLERANCE,
