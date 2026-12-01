@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import functools
 import importlib.util
+import weakref
 
 import torch
 
@@ -27,12 +28,46 @@ _SOURCE = r"""
 #define SQRT_PI_OVER_2 0.886226925452758f
 #define TWO_OVER_SQRT_PI 1.1283791670955126f
 
-__device__ __forceinline__ float sample_master(
-    const float* __restrict__ texture, int base, int n, float vx, float vy, float vz)
+// A master's texture, channels of n x n texels, read a bilinear quad at a time:
+// t00 at (x0, y0), t01 at (x0 + 1, y0), t10 at (x0, y0 + 1), t11 at both, each
+// clamped to the channel's edge. As a flat array of floats, or as a CUDA array
+// (TextureArray), whose 2D layout keeps a quad and its neighbours in one cache
+// line: patterns deformed apart then share the texture cache, where the flat
+// array's rows each cost their own lines.
+struct FlatTexture {
+    const float* __restrict__ t;
+    int n;
+    __device__ __forceinline__ void quad(int channel, int x0, int y0, float& t00, float& t01,
+                                         float& t10, float& t11) const
+    {
+        int x1 = min(x0 + 1, n - 1), y1 = min(y0 + 1, n - 1);
+        const float* c = t + (size_t)channel * n * n;
+        t00 = c[y0 * n + x0]; t01 = c[y0 * n + x1];
+        t10 = c[y1 * n + x0]; t11 = c[y1 * n + x1];
+    }
+};
+
+// The channels stacked down a CUDA array, each n + 1 rows (its last repeated, as
+// the flat clamp reads it) by n, clamped across: tex2Dgather returns the quad in
+// one fetch, exact, and the weights stay this code's.
+struct TextureArray {
+    cudaTextureObject_t texture;
+    int n;
+    __device__ __forceinline__ void quad(int channel, int x0, int y0, float& t00, float& t01,
+                                         float& t10, float& t11) const
+    {
+        float4 q = tex2Dgather<float4>(texture, x0 + 1.f, channel * (n + 1) + y0 + 1.f, 0);
+        t00 = q.w; t01 = q.z; t10 = q.x; t11 = q.y;
+    }
+};
+
+// The direction v's texel coordinates (px, py) on the modified Lambert square of
+// n texels, and its hemisphere's channel offset (1 below the equator).
+__device__ __forceinline__ int lambert_texel(
+    int n, float vx, float vy, float vz, float& px, float& py)
 {
     float inverse = rsqrtf(fmaxf(vx * vx + vy * vy + vz * vz, 1e-24f));
     vx *= inverse; vy *= inverse; vz *= inverse;
-    int channel = base + (vz < 0.f ? 1 : 0);
     float abs_z = fabsf(vz);
     float lx = 0.f, ly = 0.f;
     if (abs_z < 1.f) {
@@ -50,15 +85,30 @@ __device__ __forceinline__ float sample_master(
         }
     }
     float last = (float)(n - 1);
-    float px = fminf(fmaxf((lx / SQRT_PI_HALF + 1.f) * 0.5f * last, 0.f), last);
-    float py = fminf(fmaxf((ly / SQRT_PI_HALF + 1.f) * 0.5f * last, 0.f), last);
+    px = fminf(fmaxf((lx / SQRT_PI_HALF + 1.f) * 0.5f * last, 0.f), last);
+    py = fminf(fmaxf((ly / SQRT_PI_HALF + 1.f) * 0.5f * last, 0.f), last);
+    return vz < 0.f ? 1 : 0;
+}
+
+template <class Texture>
+__device__ __forceinline__ float sample_texture(
+    const Texture& texture, int base, float vx, float vy, float vz)
+{
+    float px, py;
+    int channel = base + lambert_texel(texture.n, vx, vy, vz, px, py);
     int x0 = (int)floorf(px), y0 = (int)floorf(py);
-    int x1 = min(x0 + 1, n - 1), y1 = min(y0 + 1, n - 1);
     float fx = px - x0, fy = py - y0;
-    const float* t = texture + (size_t)channel * n * n;
-    float top = t[y0 * n + x0] * (1.f - fx) + t[y0 * n + x1] * fx;
-    float bottom = t[y1 * n + x0] * (1.f - fx) + t[y1 * n + x1] * fx;
+    float t00, t01, t10, t11;
+    texture.quad(channel, x0, y0, t00, t01, t10, t11);
+    float top = t00 * (1.f - fx) + t01 * fx;
+    float bottom = t10 * (1.f - fx) + t11 * fx;
     return top * (1.f - fy) + bottom * fy;
+}
+
+__device__ __forceinline__ float sample_master(
+    const float* __restrict__ texture, int base, int n, float vx, float vy, float vz)
+{
+    return sample_texture(FlatTexture{texture, n}, base, vx, vy, vz);
 }
 
 // sample_master and its gradient with respect to the direction v (before it is
@@ -67,10 +117,12 @@ __device__ __forceinline__ float sample_master(
 // with gx null, the facets' slope itself, then the Lambert square's map and the
 // normalization. Clamped at the square's edge, the gradient along that axis is
 // zero there.
+template <class Texture>
 __device__ __forceinline__ float sample_gradient(
-    const float* __restrict__ texture, const float* __restrict__ gx,
-    const float* __restrict__ gy, int base, int n, float vx, float vy, float vz, float* dv)
+    const Texture& texture, const float* __restrict__ gx,
+    const float* __restrict__ gy, int base, float vx, float vy, float vz, float* dv)
 {
+    const int n = texture.n;
     float inverse = rsqrtf(fmaxf(vx * vx + vy * vy + vz * vz, 1e-24f));
     float x = vx * inverse, y = vy * inverse, z = vz * inverse;
     int channel = base + (z < 0.f ? 1 : 0);
@@ -114,22 +166,23 @@ __device__ __forceinline__ float sample_gradient(
     int x0 = (int)floorf(px), y0 = (int)floorf(py);
     int x1 = min(x0 + 1, n - 1), y1 = min(y0 + 1, n - 1);
     float fx = px - x0, fy = py - y0;
-    size_t offset = (size_t)channel * n * n;
-    int i00 = y0 * n + x0, i01 = y0 * n + x1, i10 = y1 * n + x0, i11 = y1 * n + x1;
     float w00 = (1.f - fx) * (1.f - fy), w01 = fx * (1.f - fy);
     float w10 = (1.f - fx) * fy, w11 = fx * fy;
-    const float* t = texture + offset;
-    float s = t[i00] * w00 + t[i01] * w01 + t[i10] * w10 + t[i11] * w11;
+    float t00, t01, t10, t11;
+    texture.quad(channel, x0, y0, t00, t01, t10, t11);
+    float s = t00 * w00 + t01 * w01 + t10 * w10 + t11 * w11;
     float sx, sy;
     if (gx) {
+        size_t offset = (size_t)channel * n * n;
+        int i00 = y0 * n + x0, i01 = y0 * n + x1, i10 = y1 * n + x0, i11 = y1 * n + x1;
         const float* tx = gx + offset;
         const float* ty = gy + offset;
         sx = (tx[i00] * w00 + tx[i01] * w01 + tx[i10] * w10 + tx[i11] * w11) * kx;
         sy = (ty[i00] * w00 + ty[i01] * w01 + ty[i10] * w10 + ty[i11] * w11) * ky;
     } else {
         // the bilinear sample's own slope: its facet's
-        sx = ((t[i01] - t[i00]) * (1.f - fy) + (t[i11] - t[i10]) * fy) * kx;
-        sy = ((t[i10] - t[i00]) * (1.f - fx) + (t[i11] - t[i01]) * fx) * ky;
+        sx = ((t01 - t00) * (1.f - fy) + (t11 - t10) * fy) * kx;
+        sy = ((t10 - t00) * (1.f - fx) + (t11 - t01) * fx) * ky;
     }
     float du[3];
     for (int c = 0; c < 3; c++) du[c] = sx * dlx[c] + sy * dly[c];
@@ -140,15 +193,22 @@ __device__ __forceinline__ float sample_gradient(
     return s;
 }
 
+template <class Texture>
+__device__ __forceinline__ float sample_turned(
+    const Texture& texture, int base, const float* __restrict__ r, const float* __restrict__ d)
+{
+    float dx = d[0], dy = d[1], dz = d[2];
+    return sample_texture(texture, base,
+                          r[0] * dx + r[1] * dy + r[2] * dz,
+                          r[3] * dx + r[4] * dy + r[5] * dz,
+                          r[6] * dx + r[7] * dy + r[8] * dz);
+}
+
 __device__ __forceinline__ float sample_rotated(
     const float* __restrict__ texture, int base, int n,
     const float* __restrict__ r, const float* __restrict__ d)
 {
-    float dx = d[0], dy = d[1], dz = d[2];
-    return sample_master(texture, base, n,
-                         r[0] * dx + r[1] * dy + r[2] * dz,
-                         r[3] * dx + r[4] * dy + r[5] * dz,
-                         r[6] * dx + r[7] * dy + r[8] * dz);
+    return sample_turned(FlatTexture{texture, n}, base, r, d);
 }
 
 // out[m, p]: rotation m's pattern at direction p, from channel pair bases[m].
@@ -417,7 +477,7 @@ extern "C" __global__ void fit_orientations(
             if (grad_x) {
                 const float* m = candidates;
                 float dv[3];
-                s = sample_gradient(texture, grad_x, grad_y, base, n,
+                s = sample_gradient(FlatTexture{texture, n}, grad_x, grad_y, base,
                                     m[0] * d[0] + m[1] * d[1] + m[2] * d[2],
                                     m[3] * d[0] + m[4] * d[1] + m[5] * d[2],
                                     m[6] * d[0] + m[7] * d[1] + m[8] * d[2], dv) - offset;
@@ -589,6 +649,8 @@ extern "C" __global__ void fit_orientations(
 // shared memory): each warp's by shuffles, then the warps' (at most
 // MAX_FIT_WARPS of them) through partial. Every thread of the block calls it.
 #define MAX_FIT_WARPS 8
+// the most multiple of a capped step the parabola jumps to
+#define PARABOLA_MOST 64.0
 template <int COUNT>
 __device__ __forceinline__ void block_totals(float* values, float* partial, double* totals)
 {
@@ -647,16 +709,26 @@ __device__ void deformed(const float* g, const double* p, const float* map, floa
 
 // fit_passes: refine_deformation as a schedule of Gauss-Newton passes over the
 // first M of the trace-free numbers (3: the rotations; 8: and the strains), the
-// Jacobian from the master's gradient, no line search and no final pass. Pass k
-// is scored at full resolution or at the coarse one (coarse[k]) and moves by
-// alpha[k] times its step: every pass's moments give the score where it stands
-// for nothing, so the fit keeps the best-scored full-resolution point it visited
-// (the first pass is at full resolution, from the given orientation: the seed).
-// With M = 3, g_out is the fitted orientation; with M = 8, p_out the best
-// point's eight numbers, whose polar parts the host takes.
+// Jacobian from the master's gradient, and no final pass. Pass k is scored at
+// full resolution or at the coarse one (coarse[k]) and moves by alpha[k] times
+// its step: every pass's moments give the score where it stands for nothing, so
+// the fit keeps the best-scored full-resolution point it visited (the first pass
+// is at full resolution, from the given orientation: the seed). With count
+// multiples, a full-resolution pass instead scores its step at each multiple and
+// takes the best that beats where it stands; when none does the fit has
+// converged and stops. With parabola, a full-resolution pass instead scores one
+// trial multiple of its step and moves to the peak of the parabola through the
+// score where it stands, the score's slope along the step (exact, from the same
+// sums) and the trial's score; the next pass's score says whether the jump rose,
+// and if not the fit goes back to the better of where it stood and the trial.
+// The trial is the last jump's multiple, so a step that falls short by the same
+// factor each pass is tried at that factor. The fit stops when neither rose, or
+// when the trial would move the numbers by less than tolerance. With M = 3, g_out
+// is the fitted orientation; with M = 8, p_out the best point's eight numbers,
+// whose polar parts the host takes. The texture is read as a TextureArray.
 template <int M>
 __device__ __forceinline__ void fit_passes_body(
-    const float* __restrict__ texture, int n,
+    unsigned long long texture_object, int n,
     const float* __restrict__ g_in, const int* __restrict__ bases,
     const float* __restrict__ maps,
     const float* __restrict__ directions, int pixels,
@@ -666,6 +738,7 @@ __device__ __forceinline__ void fit_passes_body(
     const int* __restrict__ coarse, const float* __restrict__ alpha, int passes,
     float max_step, float damping, float margin, float offset, float floor_,
     const float* __restrict__ grad_x, const float* __restrict__ grad_y,
+    const float* __restrict__ multiples, int tries, int parabola, float tolerance,
     float* __restrict__ g_out, float* __restrict__ p_out,
     float* __restrict__ score_out, int* __restrict__ refused_out)
 {
@@ -681,6 +754,22 @@ __device__ __forceinline__ void fit_passes_body(
     double* p = state;
     double* best_p = state + M;
     double* scores = state + 2 * M;
+    // the line search: its step, its candidates, the score where the pass stands,
+    // whether this pass searches and whether the fit has converged
+    __shared__ double step[M], standing;
+    __shared__ float tried[9 * MAX_MULTIPLES];
+    __shared__ int search, done;
+    // the parabola's: the trial's multiple, the slope along the step, and the point
+    // to go back to (with its score, and whether it was a trial) should a jump fail
+    __shared__ double trial, slope, back_p[M], back_score, back_trial;
+    __shared__ int pending;
+    const TextureArray texture{(cudaTextureObject_t)texture_object, n};
+    const int trying = parabola ? 1 : tries;
+    if (threadIdx.x == 0) {
+        done = 0;
+        pending = 0;
+        trial = (parabola && tries > 0) ? multiples[0] : 0.0;
+    }
     long long i = blockIdx.x;
     int t = threadIdx.x, b = blockDim.x;
     if (t < 9) {
@@ -713,6 +802,7 @@ __device__ __forceinline__ void fit_passes_body(
     for (int q = 0; q < 9; q++) gr[q] = g[q];
 
     for (int pass = 0; pass < passes; pass++) {
+        if (done) break;
         bool low = coarse[pass] != 0;
         const float* d_all = low ? coarse_directions : directions;
         const float* row = low ? coarse_row : full_row;
@@ -731,7 +821,7 @@ __device__ __forceinline__ void fit_passes_body(
             float gh = gh_all ? gh_all[q] : 0.f;
             float r = (row[q] - a * gh) * inverse_length;
             float dv[3];
-            float s = sample_gradient(texture, grad_x, grad_y, base, n,
+            float s = sample_gradient(texture, grad_x, grad_y, base,
                                       m[0] * d[0] + m[1] * d[1] + m[2] * d[2],
                                       m[3] * d[0] + m[4] * d[1] + m[5] * d[2],
                                       m[6] * d[0] + m[7] * d[1] + m[8] * d[2], dv) - offset;
@@ -804,7 +894,24 @@ __device__ __forceinline__ void fit_passes_body(
             for (int x = 0; x < M; x++) A[x][x] += damping * trace / M;
             double change[M];
             double safe = fmax(scale, (double)floor_);
-            for (int c = 0; c < M; c++) change[c] = (jr[c] + scale * jg[c] * fit_ghost) / safe;
+            // the score's gradient: change times safe / sqrt(1 - ghost^2)
+            double rise[M], off = sqrt(fmax(1.0 - fit_ghost * fit_ghost, 1e-12));
+            for (int c = 0; c < M; c++) {
+                change[c] = (jr[c] + scale * jg[c] * fit_ghost) / safe;
+                rise[c] = (jr[c] + scale * jg[c] * fit_ghost) / off;
+            }
+            // a jump the last pass took scored no better than the point it left:
+            // back to that point, and from there no step unless it was a trial's
+            bool back = false;
+            if (!low && parabola && pending) {
+                pending = 0;
+                if (!(current > back_score)) {
+                    back = true;
+                    for (int x = 0; x < M; x++) p[x] = back_p[x];
+                    if (back_trial > 0.0) trial = back_trial;
+                    else done = 1;
+                }
+            }
             // Cholesky in place (lower triangle); a non-positive pivot takes no step
             bool solved = true;
             for (int x = 0; x < M && solved; x++) {
@@ -832,12 +939,108 @@ __device__ __forceinline__ void fit_passes_body(
                 }
                 for (int x = 0; x < M; x++) reach = fmax(reach, fabs(change[x]));
             }
-            if (solved && isfinite(reach)) {
+            bool searching = !low && tries > 0;
+            search = 0;
+            if (!back && solved && isfinite(reach)) {
                 double cap = alpha[pass] * max_step / fmax(reach, (double)max_step);
-                for (int x = 0; x < M; x++) p[x] += change[x] * cap;
+                if (searching) {
+                    search = 1;
+                    standing = current;
+                    for (int x = 0; x < M; x++) step[x] = change[x] * cap;
+                    slope = 0.0;
+                    for (int x = 0; x < M; x++) slope += rise[x] * step[x];
+                    for (int m = 0; m < trying; m++) {
+                        double q[M], multiple = parabola ? trial : multiples[m];
+                        for (int x = 0; x < M; x++) q[x] = p[x] + multiple * step[x];
+                        deformed<M>(g, q, mp, tried + 9 * m);
+                    }
+                    double move = 0.0;
+                    for (int x = 0; x < M; x++) move = fmax(move, fabs(step[x]));
+                    // converged: no rise along the step, or the trial would move
+                    // the numbers by less than the tolerance
+                    if (parabola && (!(slope > 0.0) || trial * move < tolerance)) {
+                        search = 0;
+                        done = 1;
+                    }
+                } else {
+                    for (int x = 0; x < M; x++) p[x] += change[x] * cap;
+                }
+            } else if (!back && searching) {
+                done = 1;
             }
         }
         __syncthreads();
+        if (search) {
+            float sums[4 * MAX_MULTIPLES];
+#pragma unroll
+            for (int k = 0; k < 4 * MAX_MULTIPLES; k++) sums[k] = 0.f;
+            for (int q = t; q < pixels; q += b) {
+                const float* d = directions + q * 3;
+                float gh = ghost ? ghost[q] : 0.f;
+                float r = (full_row[q] - a * gh) * inverse_length;
+                for (int m = 0; m < trying; m++) {
+                    float s = sample_turned(texture, base, tried + 9 * m, d) - offset;
+                    sums[m] += s;
+                    sums[MAX_MULTIPLES + m] += s * s;
+                    sums[2 * MAX_MULTIPLES + m] += s * r;
+                    sums[3 * MAX_MULTIPLES + m] += s * gh;
+                }
+            }
+            block_totals<4 * MAX_MULTIPLES>(sums, partial, totals);
+            if (t == 0 && parabola) {
+                double sum = totals[0], squares = totals[MAX_MULTIPLES];
+                double sigma = sqrt(fmax(squares - sum * sum / pixels, (double)floor_));
+                double fit_row = totals[2 * MAX_MULTIPLES] / sigma;
+                double fit_ghost = totals[3 * MAX_MULTIPLES] / sigma;
+                double at_trial = fit_row / sqrt(fmax(1.0 - fit_ghost * fit_ghost, 1e-12));
+                if (!isfinite(at_trial)) at_trial = -1e30;
+                bool better = at_trial > standing;
+                if (at_trial > scores[1]) {
+                    scores[1] = at_trial;
+                    for (int x = 0; x < M; x++) best_p[x] = p[x] + trial * step[x];
+                }
+                // the parabola through the score here, its slope and the trial's score
+                double curve = 2.0 * (at_trial - standing - slope * trial) / (trial * trial);
+                double peak = curve < 0.0 ? -slope / curve : 8.0 * trial;
+                peak = fmin(fmax(peak, trial / 16.0), fmin(8.0 * trial, (double)PARABOLA_MOST));
+                if (fabs(peak - trial) <= 0.1 * trial) {
+                    // the trial is the peak: take it if it rose, else converged
+                    if (better) for (int x = 0; x < M; x++) p[x] += trial * step[x];
+                    else done = 1;
+                } else {
+                    // jump to the peak; the next pass's score says whether it rose
+                    for (int x = 0; x < M; x++) back_p[x] = p[x] + (better ? trial : 0.0) * step[x];
+                    back_score = better ? at_trial : standing;
+                    back_trial = better ? trial : 0.0;
+                    for (int x = 0; x < M; x++) p[x] += peak * step[x];
+                    pending = 1;
+                    trial = peak;
+                }
+            } else if (t == 0) {
+                double best = standing, chosen = 0.0;
+                for (int m = 0; m < tries; m++) {
+                    double sum = totals[m], squares = totals[MAX_MULTIPLES + m];
+                    double sigma = sqrt(fmax(squares - sum * sum / pixels, (double)floor_));
+                    double fit_row = totals[2 * MAX_MULTIPLES + m] / sigma;
+                    double fit_ghost = totals[3 * MAX_MULTIPLES + m] / sigma;
+                    double score = fit_row / sqrt(fmax(1.0 - fit_ghost * fit_ghost, 1e-12));
+                    if (isfinite(score) && score > best) {
+                        best = score;
+                        chosen = multiples[m];
+                    }
+                }
+                if (chosen > 0.0) {
+                    for (int x = 0; x < M; x++) p[x] += chosen * step[x];
+                    if (best > scores[1]) {
+                        scores[1] = best;
+                        for (int x = 0; x < M; x++) best_p[x] = p[x];
+                    }
+                } else {
+                    done = 1;
+                }
+            }
+            __syncthreads();
+        }
     }
 
     if (t == 0) {
@@ -865,7 +1068,7 @@ __device__ __forceinline__ void fit_passes_body(
 }
 
 #define FIT_PASSES_ARGUMENTS \
-    const float* __restrict__ texture, int n, \
+    unsigned long long texture, int n, \
     const float* __restrict__ g_in, const int* __restrict__ bases, \
     const float* __restrict__ maps, \
     const float* __restrict__ directions, int pixels, \
@@ -874,11 +1077,12 @@ __device__ __forceinline__ void fit_passes_body(
     const float* __restrict__ coarse_rows, const float* __restrict__ coarse_ghost, \
     const int* __restrict__ coarse, const float* __restrict__ alpha, int passes, \
     float max_step, float damping, float margin, float offset, float floor_, \
-    const float* __restrict__ grad_x, const float* __restrict__ grad_y
+    const float* __restrict__ grad_x, const float* __restrict__ grad_y, \
+    const float* __restrict__ multiples, int tries, int parabola, float tolerance
 #define FIT_PASSES_FORWARD \
     texture, n, g_in, bases, maps, directions, pixels, rows, ghost, \
     coarse_directions, coarse_pixels, coarse_rows, coarse_ghost, coarse, alpha, passes, \
-    max_step, damping, margin, offset, floor_, grad_x, grad_y
+    max_step, damping, margin, offset, floor_, grad_x, grad_y, multiples, tries, parabola, tolerance
 
 // The orientation fit: g_out (N, 3, 3).
 extern "C" __global__ void fit_passes(
@@ -1340,6 +1544,84 @@ def _device_constant(values: tuple, dtype: torch.dtype, device: torch.device) ->
     return torch.tensor(values, dtype=dtype, device=device)
 
 
+def once_per_tensor(cache: dict, tensor: torch.Tensor, build):
+    """``build(tensor)``, once while *tensor* lives: *cache* holds it by the
+    tensor's ``id`` with a weak reference to it, so an entry goes with its tensor.
+    Keyed by the memory's address instead, a tensor freed and another of the same
+    size allocated in its place would be handed the first one's. A tensor changed
+    in place keeps what was built from it before."""
+    key = id(tensor)
+    held = cache.get(key)
+    if held is None or held[0]() is not tensor:
+
+        def forget(ref, key=key):
+            if cache.get(key, (None,))[0] is ref:
+                del cache[key]
+
+        held = (weakref.ref(tensor, forget), build(tensor))
+        cache[key] = held
+    return held[1]
+
+
+class TextureArray:
+    """A master texture ``(..., n, n)`` as a CUDA array read through a texture
+    object, for the kernels that sample it as ``TextureArray`` (the CUDA source's):
+    its channels stacked down the array, each ``n + 1`` rows (the last repeated,
+    as the flat texture's clamp reads it) by ``n``. A bilinear quad comes in one
+    ``tex2Dgather``, exact, and the array's 2D layout keeps a quad and its
+    neighbours in one cache line. On the SiGe reference at 1024 (6145 texels a
+    side), patterns at deformations 1e-2 apart were scored 5 to 10 times faster
+    than from the flat array, whose rows each cost their own lines; the flat
+    array also got slower per pattern with more patterns at once."""
+
+    def __init__(self, texture: torch.Tensor):
+        import cupy
+        from cupy.cuda import runtime
+        from cupy.cuda import texture as cuda_texture
+
+        n = int(texture.shape[-1])
+        channels = texture.reshape(-1, n, n).float()
+        stacked = torch.cat([channels, channels[:, -1:]], dim=1).reshape(-1, n).contiguous()
+        height = stacked.shape[0]
+        limit = runtime.getDeviceProperties(texture.device.index or 0)["maxTexture2D"]
+        if n > limit[0] or height > limit[1]:
+            raise ValueError(
+                f"a texture of {len(channels)} channels of {n} texels stacks to {n} x {height};"
+                f" the device's 2D arrays are at most {limit[0]} x {limit[1]}"
+            )
+        torch.cuda.current_stream(texture.device).synchronize()
+        with cupy.cuda.Device(texture.device.index or 0):
+            channel = cuda_texture.ChannelFormatDescriptor(
+                32, 0, 0, 0, runtime.cudaChannelFormatKindFloat
+            )
+            self.array = cuda_texture.CUDAarray(channel, n, height)
+            self.array.copy_from(_cupy(stacked))
+            resource = cuda_texture.ResourceDescriptor(
+                runtime.cudaResourceTypeArray, cuArr=self.array
+            )
+            description = cuda_texture.TextureDescriptor(
+                (runtime.cudaAddressModeClamp, runtime.cudaAddressModeClamp),
+                runtime.cudaFilterModePoint,
+                runtime.cudaReadModeElementType,
+            )
+            self.object = cuda_texture.TextureObject(resource, description)
+        self.n = n
+
+    @property
+    def handle(self):
+        import cupy
+
+        return cupy.uint64(self.object.ptr)
+
+
+_TEXTURE_ARRAYS: dict = {}
+
+
+def texture_array(texture: torch.Tensor) -> TextureArray:
+    """*texture*'s :class:`TextureArray`, made once while it lives."""
+    return once_per_tensor(_TEXTURE_ARRAYS, texture, TextureArray)
+
+
 def _output(out, index, shape, device, dtype):
     """``out[index]`` when the caller gave buffers, else a new tensor of *shape*."""
     if out is not None:
@@ -1554,6 +1836,9 @@ def fit_passes(
     gradients,
     strain=False,
     threads=FIT_THREADS,
+    multiples=(),
+    parabola=False,
+    tolerance=0.0,
     out=None,
 ):
     """The orientation fit as a *schedule* of ``(coarse, alpha)`` passes, in one
@@ -1568,6 +1853,19 @@ def fit_passes(
     :func:`~de_ebsd.index.live.deformation.trace_free_basis`, zero where refused.
     *threads* per block is a multiple of 32, at most 32 * MAX_FIT_WARPS.
 
+    With *multiples* (at most :data:`MAX_MULTIPLES`), each full-resolution pass
+    scores its step at each multiple and takes the best that beats where it
+    stands; when none does the fit has converged and stops, so *schedule* is
+    then the most passes. With *parabola* a pass instead tries one multiple, the
+    first *multiples*' at first and then the last jump's, and moves to the peak
+    of the parabola through the score, its slope along the step and the trial's
+    score, checked by the next pass's score; the fit stops when neither rose, or
+    when a trial would move the numbers by less than *tolerance*.
+
+    *texture* is a :class:`TextureArray`, or a tensor read as its
+    :func:`texture_array`, made on the first call with it: it must not change
+    afterwards.
+
     *out*, when given, is the contiguous ``(g, score, refused)`` buffers to write,
     *refused* int32; it then comes back as that buffer, nonzero where refused,
     rather than as a new boolean tensor."""
@@ -1575,6 +1873,10 @@ def fit_passes(
 
     if not schedule or schedule[0][0]:
         raise ValueError("the first pass is at full resolution")
+    if len(multiples) > MAX_MULTIPLES:
+        raise ValueError(f"at most {MAX_MULTIPLES} line-search multiples")
+    if parabola and not multiples:
+        raise ValueError("the parabola starts from a first multiple")
     if threads % 32 or not 0 < threads <= 32 * MAX_FIT_WARPS:
         raise ValueError(f"threads must be a multiple of 32, at most {32 * MAX_FIT_WARPS}")
     n = len(g)
@@ -1582,7 +1884,8 @@ def fit_passes(
     score = _output(out, 1, (n,), g.device, torch.float32)
     refused = _output(out, 2, (n,), g.device, torch.int32)
     out = _output(out, 0, (n, 8) if strain else (n, 3, 3), g.device, torch.float32)
-    texture = texture.contiguous()
+    # read as a CUDA array, made once per texture: the texture must not change after
+    array = texture if isinstance(texture, TextureArray) else texture_array(texture)
     lows = _device_constant(tuple(int(c) for c, _ in schedule), torch.int32, g.device)
     alphas = _device_constant(tuple(float(a) for _, a in schedule), torch.float32, g.device)
 
@@ -1595,8 +1898,8 @@ def fit_passes(
         (n,),
         (threads,),
         (
-            _cupy(texture),
-            cupy.int32(texture.shape[-1]),
+            array.handle,
+            cupy.int32(array.n),
             _cupy(g.float()),
             _cupy(bases.to(torch.int32)),
             optional(maps),
@@ -1618,6 +1921,14 @@ def fit_passes(
             cupy.float32(floor),
             optional(gradients[0] if gradients is not None else None),
             optional(gradients[1] if gradients is not None else None),
+            optional(
+                _device_constant(tuple(float(m) for m in multiples), torch.float32, g.device)
+                if multiples
+                else None
+            ),
+            cupy.int32(len(multiples)),
+            cupy.int32(1 if parabola else 0),
+            cupy.float32(tolerance),
             _cupy(out),
             _cupy(score),
             _cupy(refused),

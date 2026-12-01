@@ -345,29 +345,45 @@ FIT_MAX_STEP = 3e-2
 #: averaged rows are not the coarse projection of the same strain (1e-4 on
 #: noise-free synthetic patterns at 128 x 128, 3.4e-4 at 64 x 64). The ten passes
 #: took 9.0-9.2 ms per 256 patterns on a Titan X, the torch fit 42-43 ms.
-STRAIN_SCHEDULE: tuple[tuple[bool, float], ...] = ((False, 1.0),) * 10
+#:
+#: Each step falls short of a large strain, though: on a 10 kV Si0.81Ge0.19
+#: layer (2026-11-30, 128 x 128, 0.773% along its growth axis against the far
+#: Si, converged) ten passes of a whole step read 0.657%, forty 0.773%. With
+#: :data:`STRAIN_LINE_SEARCH` the passes stop when they converge: twenty and
+#: forty read the same, ten 0.772%. The search cost about 1.8 times the ten
+#: plain passes' time per scan point, indexing included.
+STRAIN_SCHEDULE: tuple[tuple[bool, float], ...] = ((False, 1.0),) * 20
+#: The multiples of each of :data:`STRAIN_SCHEDULE`'s full-resolution steps a
+#: pass tries, keeping the best that beats where it stands
+#: (:func:`~de_ebsd.index._kernels.fit_passes`); empty, none.
+STRAIN_LINE_SEARCH: tuple[float, ...] = (1.0, 2.0, 8.0, 32.0)
 #: The largest change one of :data:`STRAIN_SCHEDULE`'s passes may make, as
 #: :data:`FIT_MAX_STEP`: with 1e-2 or 5e-3 the same passes fell further short.
 STRAIN_MAX_STEP = FIT_MAX_STEP
 
-_TEXTURE_GRADIENTS: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+#: Each live texture's :func:`texture_gradients` (``_kernels.once_per_tensor``).
+_TEXTURE_GRADIENTS: dict = {}
+
+
+def texture_gradients(texture: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """A master *texture*'s derivatives along its columns and rows, per texel, by
+    central differences (one-sided at its edges): sampled bilinearly they are
+    the slope of the master, where the bilinear sample's own derivative is the
+    slope of its facets."""
+    t = texture.float().contiguous()
+    x, y = torch.empty_like(t), torch.empty_like(t)
+    x[..., 1:-1] = 0.5 * (t[..., 2:] - t[..., :-2])
+    x[..., 0], x[..., -1] = t[..., 1] - t[..., 0], t[..., -1] - t[..., -2]
+    y[..., 1:-1, :] = 0.5 * (t[..., 2:, :] - t[..., :-2, :])
+    y[..., 0, :], y[..., -1, :] = t[..., 1, :] - t[..., 0, :], t[..., -1, :] - t[..., -2, :]
+    return x.contiguous(), y.contiguous()
 
 
 def _texture_gradients(texture: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """A master *texture*'s derivatives along its columns and rows, per texel, by
-    central differences (one-sided at its edges), once per texture: sampled
-    bilinearly they are the slope of the master, where the bilinear sample's
-    own derivative is the slope of its facets."""
-    key = (texture.data_ptr(), texture.numel())
-    if key not in _TEXTURE_GRADIENTS:
-        t = texture.float().contiguous()
-        x, y = torch.empty_like(t), torch.empty_like(t)
-        x[..., 1:-1] = 0.5 * (t[..., 2:] - t[..., :-2])
-        x[..., 0], x[..., -1] = t[..., 1] - t[..., 0], t[..., -1] - t[..., -2]
-        y[..., 1:-1, :] = 0.5 * (t[..., 2:, :] - t[..., :-2, :])
-        y[..., 0, :], y[..., -1, :] = t[..., 1, :] - t[..., 0, :], t[..., -1, :] - t[..., -2, :]
-        _TEXTURE_GRADIENTS[key] = (x.contiguous(), y.contiguous())
-    return _TEXTURE_GRADIENTS[key]
+    """:func:`texture_gradients`, once per texture while it lives."""
+    from de_ebsd.index._kernels import once_per_tensor
+
+    return once_per_tensor(_TEXTURE_GRADIENTS, texture, texture_gradients)
 
 
 def _fit_passes(
@@ -428,6 +444,7 @@ def _fit_passes(
         gradients=None if strain else _texture_gradients(indexer.texture),
         strain=strain,
         threads=_kernels.FIT_STRAIN_THREADS if strain else _kernels.FIT_THREADS,
+        multiples=STRAIN_LINE_SEARCH if strain else (),
         out=out,
     )
 

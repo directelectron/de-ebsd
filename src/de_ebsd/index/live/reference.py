@@ -29,6 +29,25 @@ What was measured, on a 15 kV Si nano-indent at 2048 x 2048 (2026-11-24):
   in every frame, does not move with the lattice, and pulls every fit toward
   zero strain (by a third at 1024 on that scan). It is the gain reference's to
   remove, not this fit's.
+
+On a 10 kV Si/Si0.81Ge0.19 layer (2026-11-30, 2048 x 2048, a deviatoric strain
+of 0.8%), fitted at 1024:
+
+* from the identity the fit converged to a lower score than the true fit's
+  (0.6322 against 0.6377), the layer at 0.52-0.63% rather than 0.77%: the bands
+  had moved some 6 pixels at the screen's edges. Hence the fit starts at
+  :data:`COARSEST_SIDE` and doubles, each size seeded by the last. (Synthetic
+  band patterns, even noisy, did not trap it: real patterns' detail does.)
+* each Gauss-Newton step fell short (:data:`TOLERANCE`), so a fixed number of
+  passes stopped wherever it ran out: hence a line search, and passes until the
+  fit converges.
+
+So fitted, the layer came within 0.05% (median) of an independent
+cross-correlation. Each pattern is fitted to the flat top of its score: a
+change in the order its sums are added (threads, batch) moved single points by
+up to 1e-4 and the layer's median by 3e-5. On a Titan X (Pascal) a pattern took
+4 ms at 1024, from 20 ms with the texture read as a flat array and four
+multiples of each step tried (:data:`FIT_THREADS`, :data:`FIT_BATCH`).
 """
 
 from __future__ import annotations
@@ -70,12 +89,40 @@ MARGIN = 0.05
 #: samples it bilinearly, and coarser textures blur the bands it matches.
 OVERSAMPLE = 6
 
-#: Full-resolution Gauss-Newton passes of one fit. From the identity on the Si
-#: indent's far field 30 passes converged to well under 1e-5.
-PASSES = 30
+#: The most Gauss-Newton passes of one fit at one size; it stops by itself well
+#: before (:data:`TOLERANCE`).
+PASSES = 60
 
-#: Patterns fitted in one launch; a 1024 x 1024 pattern's rows are 4 MB.
-FIT_BATCH = 64
+#: Each pass moves along its Gauss-Newton step to the peak of a parabola through
+#: the score, its slope and one trial (the kernel's line search), and the fit
+#: stops when a move would change the eight numbers by less than this. The
+#: reference's noise inflates the fit's normal matrix, so a step falls short, by
+#: 2 to 32 times on the SiGe layer's points at 1024: there 30 passes of a whole
+#: step stopped up to 6.5e-4 short of the converged strain, and more passes moved
+#: it further. With the line search 60 passes and 240 gave the same strains. Four
+#: trial multiples a pass (1, 2, 8, 32) came to the same strains within 7e-5 at
+#: 1.4 times the time; 3e-6 cost nothing in strain against none and saved a
+#: quarter of the time; 1e-5 moved the layer's median by 1.6e-5. A looser
+#: tolerance at the coarser sizes only hands the finest a worse start: its fit
+#: then ran longer and ended up to 6e-4 away on single points.
+TOLERANCE = 3e-6
+
+#: Threads per block of the fit, one block per pattern: more than the master
+#: fit's (:data:`~de_ebsd.index._kernels.FIT_STRAIN_THREADS`), whose patterns are
+#: small. At 1024, 128 patterns a launch, 256 threads took 4.0 ms a pattern, 128
+#: threads 5.1 and 64 threads 8 to 15.
+FIT_THREADS = 256
+
+#: The smallest side the fit starts from: :class:`StrainReference` fits at it,
+#: then at each doubling up to its own shape, each from the last one's fit. A
+#: side halved halves how far a strain moves the bands, in pixels.
+COARSEST_SIDE = 256
+
+#: Patterns fitted in one launch; a 1024 x 1024 pattern's rows are 4 MB, and its
+#: three sizes' with the frames about 30 MB in all. At 128 a pattern took 4.0 ms,
+#: at 64 4.5; at 256 the flattening slowed on a 12 GB card, and at 512 the card
+#: ran out and paged (20 ms).
+FIT_BATCH = 128
 
 #: Frames binned and flattened at once: a 2048 x 2048 frame is 16 MB as float.
 FLATTEN_BATCH = 16
@@ -207,6 +254,30 @@ def project_to_texture(image: torch.Tensor, detector, texels: int, chunk: int = 
     return out
 
 
+@dataclass(frozen=True)
+class _Level:
+    """The reference at one of the fit's sizes."""
+
+    shape: tuple[int, int]
+    detector: object
+    keep: torch.Tensor
+    directions: torch.Tensor
+    texture: object
+    """The reference projected onto the sphere, as the kernel reads it: a
+    :class:`~de_ebsd.index._kernels.TextureArray`, and only that (6145 texels a
+    side at 1024, 300 MB)."""
+    offset: float
+
+
+def level_shapes(shape, coarsest: int = COARSEST_SIDE) -> list[tuple[int, int]]:
+    """The sizes a fit at *shape* runs at, coarsest first: *shape* halved while
+    both sides stay even and its rows at least *coarsest*."""
+    shapes = [tuple(int(v) for v in shape)]
+    while shapes[-1][0] % 2 == 0 and shapes[-1][1] % 2 == 0 and shapes[-1][0] // 2 >= coarsest:
+        shapes.append((shapes[-1][0] // 2, shapes[-1][1] // 2))
+    return shapes[::-1]
+
+
 class StrainReference:
     """A strain-free reference pattern, ready to fit scan patterns against.
 
@@ -224,7 +295,9 @@ class StrainReference:
         phase's symmetry and the phase: with the first two :meth:`fit` seeds
         each pattern with the lattice turn its own orientation gives.
     most
-        The most rows the frames are binned to (:data:`STRAIN_SIDE`).
+        The most rows the frames are binned to (:data:`STRAIN_SIDE`). The fit
+        starts at :data:`COARSEST_SIDE` and doubles up to it
+        (:func:`level_shapes`).
     device
         A CUDA device: the fit is the fused kernel's.
     """
@@ -241,7 +314,6 @@ class StrainReference:
         device="cuda",
     ):
         from de_ebsd.index import _kernels
-        from de_ebsd.index.live.deformation import _texture_gradients
 
         if not _kernels.available(device):
             raise RuntimeError(f"the reference fit runs on a CUDA device with CuPy, not {device}")
@@ -257,25 +329,38 @@ class StrainReference:
         total = torch.zeros(self.frame_shape, device=self.device, dtype=torch.float32)
         for frame in t:
             total += frame.to(device=self.device, dtype=torch.float32)
-        image = flatten(binned(total, self.shape, self.device))[0]
-        rows, cols = self.shape
+        self.levels = [
+            self._level(total, shape) for shape in level_shapes(self.shape, COARSEST_SIDE)
+        ]
+
+    def _level(self, total: torch.Tensor, shape) -> _Level:
+        """The reference's summed frame *total* at the fit size *shape*."""
+        detector = replace(self.detector, shape=shape)
+        image = flatten(binned(total, shape, self.device))[0]
+        rows, cols = shape
         inset_rows, inset_cols = round(MARGIN * rows), round(MARGIN * cols)
         y, x = torch.meshgrid(
             torch.arange(rows, device=self.device),
             torch.arange(cols, device=self.device),
             indexing="ij",
         )
-        self.keep = (
+        keep = (
             (y >= inset_rows)
             & (y < rows - inset_rows)
             & (x >= inset_cols)
             & (x < cols - inset_cols)
         ).reshape(-1)
-        self.every_direction = self.detector.direction_cosines(device=self.device)
-        self.directions = self.every_direction[self.keep].contiguous()
-        self.texture = project_to_texture(image, self.detector, OVERSAMPLE * max(rows, cols) + 1)
-        self.gradients = _texture_gradients(self.texture)
-        self._offset = float(self.texture.mean())
+        from de_ebsd.index._kernels import TextureArray
+
+        texture = project_to_texture(image, detector, OVERSAMPLE * max(rows, cols) + 1)
+        return _Level(
+            shape=tuple(shape),
+            detector=detector,
+            keep=keep,
+            directions=detector.direction_cosines(device=self.device)[keep].contiguous(),
+            texture=TextureArray(texture),
+            offset=float(texture.mean()),
+        )
 
     def bin(self, frames) -> torch.Tensor:
         """*frames* ``(N, H, W)`` at the reference's frame shape, summed to the
@@ -295,9 +380,11 @@ class StrainReference:
         the reference's *rotation* and *symmetry*); without them from none,
         which holds for a fraction of a degree.
 
-        Each pattern is flattened (:func:`flatten`) and fitted in
-        :data:`PASSES` Gauss-Newton passes of the fused kernel."""
-        from de_ebsd.index.live.deformation import center_maps
+        Each pattern is flattened (:func:`flatten`) and fitted by the fused
+        kernel's Gauss-Newton passes, with a line search until they converge
+        (:data:`TOLERANCE`), at each of the reference's sizes, coarsest first,
+        each from the last one's fit."""
+        from de_ebsd.index.live.deformation import center_maps, trace_free_basis
 
         t = as_frames(frames)
         t = t[None] if t.ndim == 2 else t
@@ -308,37 +395,45 @@ class StrainReference:
             )
         n = len(t)
         seed = self._seed(n, rotations)
-        maps = (
-            None
-            if pattern_centers is None
-            else center_maps(self.detector, np.asarray(pattern_centers, float), self.device)
-        )
+        centers = None if pattern_centers is None else np.asarray(pattern_centers, float)
+        maps = [
+            None if centers is None else center_maps(level.detector, centers, self.device)
+            for level in self.levels
+        ]
+        basis = trace_free_basis(self.device).double()
+        eye = torch.eye(3, device=self.device, dtype=torch.float64)
         p = torch.empty(n, 8, device=self.device)
         score = torch.empty(n, device=self.device)
         refused = torch.empty(n, dtype=torch.bool, device=self.device)
         for lo in range(0, n, FIT_BATCH):
             hi = min(n, lo + FIT_BATCH)
-            flat = flatten(binned(t[lo:hi], self.shape, self.device))
-            batch_maps = None if maps is None else maps[lo:hi].contiguous()
-            p[lo:hi], score[lo:hi], refused[lo:hi] = self._passes(
-                flat, seed[lo:hi], batch_maps, PASSES
-            )
+            finest = binned(t[lo:hi], self.shape, self.device)
+            for k, level in enumerate(self.levels):
+                if k:
+                    # the last size's fit, g (I - beta), seeds this one
+                    beta = torch.einsum("nc,cij->nij", p[lo:hi].double(), basis)
+                    seed[lo:hi] = (seed[lo:hi].double() @ (eye - beta)).float()
+                flat = flatten(binned(finest, level.shape, self.device))
+                batch_maps = None if maps[k] is None else maps[k][lo:hi].contiguous()
+                p[lo:hi], score[lo:hi], refused[lo:hi] = self._passes(
+                    level, flat, seed[lo:hi], batch_maps, PASSES
+                )
         strain, rotation_vector = _deformation_parts(p, seed)
         strain = torch.where(refused[:, None, None], torch.nan, strain)
         rotation_vector = torch.where(refused[:, None], torch.nan, rotation_vector)
         return ReferenceStrain(strain=strain, rotation_vector=rotation_vector, score=score)
 
-    def _passes(self, flat, g, maps, passes):
-        """The fused kernel's fit of the flattened patterns *flat* ``(N, H, W)``
-        from *g* ``(N, 3, 3)``: ``(p, score, refused)``."""
+    def _passes(self, level: _Level, flat, g, maps, passes):
+        """The fused kernel's fit at *level* of the flattened patterns *flat*
+        ``(N, H, W)`` from *g* ``(N, 3, 3)``: ``(p, score, refused)``."""
         from de_ebsd.index import _kernels
         from de_ebsd.index.live.deformation import DEFORMATION_SCORE_MARGIN, STRAIN_MAX_STEP
 
         n = len(flat)
-        rows = normalize_rows(flat.reshape(n, -1)[:, self.keep])
-        full = (self.directions, rows, None)
+        rows = normalize_rows(flat.reshape(n, -1)[:, level.keep])
+        full = (level.directions, rows, None)
         return _kernels.fit_passes(
-            self.texture,
+            level.texture,
             g.contiguous(),
             torch.zeros(n, dtype=torch.int32, device=self.device),
             maps,
@@ -348,11 +443,17 @@ class StrainReference:
             max_step=STRAIN_MAX_STEP,
             damping=1e-3,
             margin=DEFORMATION_SCORE_MARGIN,
-            offset=self._offset,
+            offset=level.offset,
             floor=SINGLE_PRECISION_FLOOR,
-            gradients=self.gradients,
+            # the bilinear texture's own slope: the slope of what the score
+            # samples. The texture's smoothed gradient stopped the fit 1e-4 off,
+            # at a lower score, on the SiGe layer
+            gradients=None,
             strain=True,
-            threads=_kernels.FIT_STRAIN_THREADS,
+            threads=FIT_THREADS,
+            multiples=(1.0,),
+            parabola=True,
+            tolerance=TOLERANCE,
         )
 
     def _seed(self, n, rotations) -> torch.Tensor:
