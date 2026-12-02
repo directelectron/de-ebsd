@@ -53,7 +53,8 @@ multiples of each step tried
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+import json
+from dataclasses import asdict, dataclass, replace
 
 import numpy as np
 import torch
@@ -77,6 +78,18 @@ STRAIN_SIDE = 1024
 #: 256-pixel band patterns a strain of 2e-3 came back within 3e-5 at no turn and
 #: 2.6e-4 at a 2 degree turn. Hence the reference is for a grain's small turns.
 FLATTEN_SIGMA = 1.0 / 16.0
+
+#: How far, in degrees, a point's orientation may be turned from the
+#: reference's for its strain to be fitted against it
+#: (:meth:`StrainReference.fit_grain`): the flattening above costs a few % of the
+#: strain past a degree or two, and a point turned further is another grain or a
+#: deformed one, whose strain is not relative to this reference. The pyramid fit,
+#: which flattens nothing, holds further (``reference_fit.REFERENCE_GRAIN_DEG``).
+GRAIN_DEG = 1.5
+
+#: The blur, in pixels, that separates a camera's fixed pixel pattern from the
+#: bands (:func:`fixed_pattern`): what is left above it is pixel-scale.
+FIXED_PATTERN_SIGMA = 2.0
 
 #: The blur's width, in pixels, that the patterns are averaged down to before it
 #: is taken (:func:`flatten`): a 64-pixel blur at 1024 is taken at 128 x 128.
@@ -324,6 +337,9 @@ class StrainReference:
         total = torch.zeros(self.frame_shape, device=self.device, dtype=torch.float32)
         for frame in t:
             total += frame.to(device=self.device, dtype=torch.float32)
+        #: The reference's frames summed, ``(H, W)`` float32 on the host: what
+        #: :meth:`save` keeps and :meth:`load` builds the reference from again.
+        self.pattern = total.cpu().numpy()
         self.levels = [
             self._level(total, shape) for shape in level_shapes(self.shape, COARSEST_SIDE)
         ]
@@ -451,6 +467,102 @@ class StrainReference:
             tolerance=TOLERANCE,
         )
 
+    def in_grain(self, phases, rotations, grain_deg: float = GRAIN_DEG) -> np.ndarray:
+        """``(N,)`` whether each point, of phase *phases* ``(N,)`` and indexed
+        orientation *rotations* ``(N, 3, 3)``, is of the reference's phase and
+        within *grain_deg* of its orientation over the phase's symmetry: the
+        points :meth:`fit_grain` measures. A NaN orientation is outside."""
+        from de_ebsd.index.reference_fit import within_grain
+
+        if self.rotation is None or self.symmetry is None:
+            raise ValueError("a grain needs the reference's rotation and symmetry")
+        rotations = np.asarray(rotations, np.float64).reshape(-1, 3, 3)
+        inside = within_grain(rotations, self.rotation, self.symmetry, grain_deg)
+        if self.phase is not None:
+            inside &= np.asarray(phases).reshape(-1) == int(self.phase)
+        return inside
+
+    def fit_grain(
+        self,
+        frames,
+        phases,
+        rotations,
+        *,
+        pattern_centers=None,
+        grain_deg: float = GRAIN_DEG,
+    ) -> ReferenceStrain:
+        """:meth:`fit` for the points of *frames* ``(N, H, W)`` in the
+        reference's grain (:meth:`in_grain`), each seeded from its own
+        orientation; every other point is NaN, its score too.
+        *pattern_centers* ``(N, 3)`` are every point's, as :meth:`fit` takes
+        them."""
+        rotations = np.asarray(rotations, np.float64).reshape(-1, 3, 3)
+        inside = self.in_grain(phases, rotations, grain_deg)
+        n = len(inside)
+        strain = torch.full((n, 3, 3), torch.nan, device=self.device)
+        rotation_vector = torch.full((n, 3), torch.nan, device=self.device)
+        score = torch.full((n,), torch.nan, device=self.device)
+        rows = np.flatnonzero(inside)
+        if not len(rows):
+            return ReferenceStrain(strain=strain, rotation_vector=rotation_vector, score=score)
+        # Every frame in the grain, a single crystal's usual case, is fitted as
+        # it lies: picking rows would copy the batch at the camera's size.
+        chosen = frames if len(rows) == n else frames[rows]
+        centers = None
+        if pattern_centers is not None:
+            centers = np.asarray(pattern_centers, np.float64).reshape(-1, 3)[rows]
+        found = self.fit(chosen, pattern_centers=centers, rotations=rotations[rows])
+        index = torch.as_tensor(rows, device=self.device)
+        strain[index] = found.strain
+        rotation_vector[index] = found.rotation_vector
+        score[index] = found.score.float()
+        return ReferenceStrain(strain=strain, rotation_vector=rotation_vector, score=score)
+
+    def save(self, path, **about) -> None:
+        """Keep the reference in *path* (``.npz``): its summed frames, detector,
+        orientation, symmetry, phase and fit size, with *about*, any
+        JSON-serializable notes of the caller's (the point it was taken at, how
+        many frames). :meth:`load` builds it again."""
+        from de_ebsd.index.reference_fit import _operators
+
+        record = {
+            "detector": asdict(self.detector),
+            "phase": self.phase,
+            "most": int(self.shape[0]),
+            "about": about,
+        }
+        arrays = {"pattern": self.pattern}
+        if self.rotation is not None:
+            arrays["rotation"] = self.rotation
+        if self.symmetry is not None:
+            arrays["symmetry"] = _operators(self.symmetry)
+        np.savez(path, record=np.asarray(json.dumps(record)), **arrays)
+
+    @classmethod
+    def load(cls, path, device="cuda") -> tuple[StrainReference, dict]:
+        """A reference :meth:`save` kept, built again on *device*, and the
+        notes it was saved with."""
+        from de_ebsd.sim.detector import EBSDDetector
+
+        with np.load(path) as saved:
+            record = json.loads(str(saved["record"]))
+            pattern = saved["pattern"]
+            rotation = saved["rotation"] if "rotation" in saved else None
+            symmetry = saved["symmetry"] if "symmetry" in saved else None
+        fields = dict(record["detector"])
+        fields["shape"] = tuple(fields["shape"])
+        fields["pattern_center"] = tuple(fields["pattern_center"])
+        reference = cls(
+            pattern,
+            EBSDDetector(**fields),
+            rotation=rotation,
+            symmetry=symmetry,
+            phase=record["phase"],
+            most=record["most"],
+            device=device,
+        )
+        return reference, record["about"]
+
     def _seed(self, n, rotations) -> torch.Tensor:
         """``(N, 3, 3)`` the kernel's starting ``g``: a test direction's
         reference direction, ``F^-1``, as the orientations give it."""
@@ -480,3 +592,38 @@ def _deformation_parts(p: torch.Tensor, seed: torch.Tensor):
     f = torch.linalg.inv(seed.double() @ (eye - beta))
     strain, rotation_vector = _polar_strain(f, eye)
     return strain.float(), rotation_vector.float()
+
+
+def fixed_pattern(frames, *, sigma: float = FIXED_PATTERN_SIGMA, device="cuda") -> np.ndarray:
+    """``(H, W)`` the camera's fixed pixel pattern: the mean of *frames*'
+    pixel-scale residuals, each frame flattened (:func:`flatten`) less its blur
+    of *sigma* pixels. Divide every frame by ``1 + pattern``, at its own
+    resolution, before the reference is built from it or it is fitted.
+
+    A gain reference that is off at the pixel scale leaves the same pattern in
+    every frame; it does not move with the lattice, so it pulls every fit
+    toward zero strain. On a DE camera's 2048 x 2048 Si indent 18% of the
+    pixel-scale structure was shared between distant frames (0.1% in synthetic
+    ones), and the far field read about 30% low at both 512 and 1024. Divided
+    by the pattern of 128 frames, away from the reference and the points
+    compared, the two sizes agreed (slope about 1).
+
+    *frames* is ``(N, H, W)``, or an iterable of frames or stacks, read a piece
+    at a time: a hundred 2048 x 2048 frames are 1.6 GB as float."""
+    from de_ebsd.index.reference_fit import _smooth
+
+    pieces = [frames] if getattr(frames, "ndim", 0) == 3 else frames
+    total = None
+    count = 0
+    with torch.no_grad():
+        for piece in pieces:
+            t = as_frames(piece)
+            t = t[None] if t.ndim == 2 else t
+            for lo in range(0, len(t), FLATTEN_BATCH):
+                flat = flatten(t[lo : lo + FLATTEN_BATCH].to(device=device, dtype=torch.float32))
+                residual = (flat - _smooth(flat, sigma)).sum(0)
+                total = residual if total is None else total + residual
+                count += len(flat)
+    if not count:
+        raise ValueError("a fixed pattern needs frames")
+    return (total / count).cpu().numpy()
