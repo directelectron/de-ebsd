@@ -139,39 +139,6 @@ class CenterPlane:
         return np.asarray(self.center) + np.asarray(positions, float) @ self.drift
 
 
-def scan_positions(scan_shape, step: float = 1.0, points=None) -> np.ndarray:
-    """``(N, 2)`` the beam's positions at a raster scan's *points* (flat
-    indices, row by row; every point when None), from the middle of the field:
-    x along a row, y down the columns, in *step*'s unit. What
-    :meth:`CenterPlane.at` and :func:`geometric_plane` take."""
-    rows, columns = (int(v) for v in scan_shape)
-    flat = np.arange(rows * columns) if points is None else np.asarray(points, np.int64)
-    y, x = np.divmod(flat, columns)
-    return np.stack([x - (columns - 1) / 2.0, y - (rows - 1) / 2.0], axis=1) * float(step)
-
-
-def geometric_plane(
-    center, screen, *, sample_tilt: float, detector_tilt: float = 0.0
-) -> CenterPlane:
-    """The pattern center across the field as the geometry alone moves it, with
-    no calibration of its drift: a :class:`CenterPlane` through *center* at the
-    field's middle, drifting per unit of beam position (:func:`scan_positions`)
-    as kikuchipy extrapolates a Bruker center, for a screen *screen* (width,
-    height) in the same unit and alpha = 90 degrees - sample tilt + detector
-    tilt: pcx falls by x / width and pcy by y cos(alpha) / height, and pcz
-    rises by y sin(alpha) / height (the screen nears the beam as it scans down a
-    tilted sample)."""
-    width, height = (float(v) for v in screen)
-    alpha = np.radians(90.0 - float(sample_tilt) + float(detector_tilt))
-    drift = np.array(
-        [
-            [-1.0 / width, 0.0, 0.0],
-            [0.0, -np.cos(alpha) / height, np.sin(alpha) / height],
-        ]
-    )
-    return CenterPlane(tuple(float(v) for v in center), drift, np.empty((0, 3)), np.empty(0))
-
-
 def centers_from_strain(
     strain,
     positions,

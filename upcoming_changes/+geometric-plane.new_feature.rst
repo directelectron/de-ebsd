@@ -1,1 +1,0 @@
-:func:`~de_ebsd.index.live.calibration.geometric_plane` gives the pattern center across a scan from the geometry alone, matching kikuchipy's ``extrapolate_pc``, and :func:`~de_ebsd.index.live.calibration.scan_positions` gives the beam positions it takes.
