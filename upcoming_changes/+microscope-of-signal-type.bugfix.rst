@@ -1,0 +1,1 @@
+An EBSD scan loaded without kikuchipy, which arrives as a plain ``Signal2D`` whose metadata still records the signal type, is now read as an SEM scan by ``microscope_of`` in both ``de_ebsd.io.hyperspy`` and ``de_ebsd.pipeline.ebsd.microscope``, which are now one function.
