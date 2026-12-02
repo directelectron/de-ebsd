@@ -2,7 +2,7 @@
 
 :func:`refine_deformation` fits each pattern against the master with eight free
 numbers (three rotations, five strains), :func:`strain_from_reference`
-cross-correlates real regions against a reference frame instead, and
+fits each against a real reference frame instead, and
 :func:`center_maps` lets every pattern of a scan have its own pattern center.
 """
 
@@ -345,29 +345,49 @@ FIT_MAX_STEP = 3e-2
 #: averaged rows are not the coarse projection of the same strain (1e-4 on
 #: noise-free synthetic patterns at 128 x 128, 3.4e-4 at 64 x 64). The ten passes
 #: took 9.0-9.2 ms per 256 patterns on a Titan X, the torch fit 42-43 ms.
-STRAIN_SCHEDULE: tuple[tuple[bool, float], ...] = ((False, 1.0),) * 10
+#:
+#: Each step falls short of a large strain, though: on a 10 kV Si0.81Ge0.19
+#: layer (2026-11-30, 128 x 128, 0.773% along its growth axis against the far
+#: Si, converged) ten passes of a whole step read 0.657%, forty 0.773%. With
+#: a line search (:data:`STRAIN_TOLERANCE`) the passes stop when they converge: twenty and
+#: forty read the same, ten 0.772%. Four trial multiples a pass cost about 1.8
+#: times the ten plain passes' time per scan point, indexing included; the
+#: parabola (:data:`STRAIN_TOLERANCE`) reached the same scores (within 1.5e-6)
+#: and strains (within 2.4e-4 on single points, the score's flat top at 128 x
+#: 128) in 0.6 times the four multiples' time.
+STRAIN_SCHEDULE: tuple[tuple[bool, float], ...] = ((False, 1.0),) * 20
+#: Each of :data:`STRAIN_SCHEDULE`'s passes moves along its step to the peak of
+#: a parabola through the score, its slope and one trial (the kernel's line
+#: search, :func:`~de_ebsd.index._kernels.fit_passes`), and the fit stops when a
+#: move would change the eight numbers by less than this.
+STRAIN_TOLERANCE = 3e-6
 #: The largest change one of :data:`STRAIN_SCHEDULE`'s passes may make, as
 #: :data:`FIT_MAX_STEP`: with 1e-2 or 5e-3 the same passes fell further short.
 STRAIN_MAX_STEP = FIT_MAX_STEP
 
-_TEXTURE_GRADIENTS: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+#: Each live texture's :func:`texture_gradients` (``_kernels.once_per_tensor``).
+_TEXTURE_GRADIENTS: dict = {}
+
+
+def texture_gradients(texture: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """A master *texture*'s derivatives along its columns and rows, per texel, by
+    central differences (one-sided at its edges): sampled bilinearly they are
+    the slope of the master, where the bilinear sample's own derivative is the
+    slope of its facets."""
+    t = texture.float().contiguous()
+    x, y = torch.empty_like(t), torch.empty_like(t)
+    x[..., 1:-1] = 0.5 * (t[..., 2:] - t[..., :-2])
+    x[..., 0], x[..., -1] = t[..., 1] - t[..., 0], t[..., -1] - t[..., -2]
+    y[..., 1:-1, :] = 0.5 * (t[..., 2:, :] - t[..., :-2, :])
+    y[..., 0, :], y[..., -1, :] = t[..., 1, :] - t[..., 0, :], t[..., -1, :] - t[..., -2, :]
+    return x.contiguous(), y.contiguous()
 
 
 def _texture_gradients(texture: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """A master *texture*'s derivatives along its columns and rows, per texel, by
-    central differences (one-sided at its edges), once per texture: sampled
-    bilinearly they are the slope of the master, where the bilinear sample's
-    own derivative is the slope of its facets."""
-    key = (texture.data_ptr(), texture.numel())
-    if key not in _TEXTURE_GRADIENTS:
-        t = texture.float().contiguous()
-        x, y = torch.empty_like(t), torch.empty_like(t)
-        x[..., 1:-1] = 0.5 * (t[..., 2:] - t[..., :-2])
-        x[..., 0], x[..., -1] = t[..., 1] - t[..., 0], t[..., -1] - t[..., -2]
-        y[..., 1:-1, :] = 0.5 * (t[..., 2:, :] - t[..., :-2, :])
-        y[..., 0, :], y[..., -1, :] = t[..., 1, :] - t[..., 0, :], t[..., -1, :] - t[..., -2, :]
-        _TEXTURE_GRADIENTS[key] = (x.contiguous(), y.contiguous())
-    return _TEXTURE_GRADIENTS[key]
+    """:func:`texture_gradients`, once per texture while it lives."""
+    from de_ebsd.index._kernels import once_per_tensor
+
+    return once_per_tensor(_TEXTURE_GRADIENTS, texture, texture_gradients)
 
 
 def _fit_passes(
@@ -428,6 +448,9 @@ def _fit_passes(
         gradients=None if strain else _texture_gradients(indexer.texture),
         strain=strain,
         threads=_kernels.FIT_STRAIN_THREADS if strain else _kernels.FIT_THREADS,
+        multiples=(1.0,) if strain else (),
+        parabola=strain,
+        tolerance=STRAIN_TOLERANCE,
         out=out,
     )
 
@@ -488,41 +511,91 @@ def _fit_orientations_fused(
     return fitted, strain, score
 
 
-def strain_from_reference(indexer, frames, reference, *, grid: int = 6, n_passes: int = 2):
+#: The smallest side a pyramid level of :func:`strain_from_reference` is fitted
+#: at: below it a pattern holds too few bands to pull the fit in.
+COARSEST_SIDE = 32
+
+
+def strain_from_reference(
+    indexer,
+    frames,
+    reference,
+    *,
+    rotations=None,
+    reference_rotation=None,
+    symmetry=None,
+    pattern_centers=None,
+    reference_center=None,
+):
     """The strain of each of *frames* ``(N, H, W)`` relative to one real
-    *reference* frame ``(H, W)``, by cross-correlating regions of the patterns
-    (:func:`~de_ebsd.index.crosscorr.hrebsd`): ``(strain, rotation_vector,
-    residual)``, the strain ``(N, 3, 3)`` and lattice rotation ``(N, 3)`` in the
-    sample frame and the fit's residual ``(N,)``.
+    *reference* frame ``(H, W)``, fitted over the whole pattern at the refine
+    shape (:func:`~de_ebsd.index.reference_fit.fit_reference`):
+    ``(strain, rotation_vector, score)``, the strain ``(N, 3, 3)`` and lattice
+    rotation ``(N, 3)`` in the sample frame and the fit's correlation ``(N,)``.
+
+    With the frames' *rotations* ``(N, 3, 3)``, the *reference_rotation*
+    ``(3, 3)`` and the phase's *symmetry*, each fit starts from the lattice
+    rotation they predict, which holds out to
+    :data:`~de_ebsd.index.reference_fit.REFERENCE_GRAIN_DEG`; without them it
+    starts from none, which holds for a fraction of a degree. The frames' and
+    the reference's *pattern_centers* default to the indexer's.
 
     No master enters, so unlike :meth:`refine_deformation` nothing about how
     well a simulation matches the camera limits it, but it measures only
-    differences from the reference, which should be strain-free, and only
-    within its grain: the remap holds for lattice rotations of a few degrees.
-    On a twin scan with a random 3e-3 strain at a 128 refine, the error relative
-    to a reference in each grain was 1.7e-3, against 7.3e-4 absolute from
-    :meth:`refine_deformation`; correlating regions against simulations
-    instead was 6e-3.
+    differences from the reference, which should be strain-free. The patterns
+    are not divided by the static background: the fit's contrast surface takes
+    up the ratio of the two points' backgrounds.
+
+    On a CUDA device the fit is :class:`~de_ebsd.index.live.reference.StrainReference`'s,
+    at the frames' own resolution binned to at most
+    :data:`~de_ebsd.index.live.reference.STRAIN_SIDE`; *reference* may then be
+    one already built, which a scan should do once, before it starts. Elsewhere
+    (tests, a machine without a GPU) it is the pyramid fit at the refine shape.
     """
-    from de_ebsd.index.crosscorr import hrebsd
+    from de_ebsd.index import _kernels, reference_fit
+    from de_ebsd.index.live.reference import StrainReference
+
+    if isinstance(reference, StrainReference) or _kernels.available(indexer.device):
+        if not isinstance(reference, StrainReference):
+            detector = indexer.detector
+            if reference_center is not None:
+                detector = replace(
+                    detector, pattern_center=tuple(float(v) for v in reference_center)
+                )
+            reference = StrainReference(
+                reference,
+                detector,
+                rotation=reference_rotation,
+                symmetry=symmetry,
+                device=indexer.device,
+            )
+        found = reference.fit(frames, pattern_centers=pattern_centers, rotations=rotations)
+        return found.strain, found.rotation_vector, found.score
 
     test = torch.cat(
-        [
-            indexer.background.remove(indexer.pooled(frames[lo : lo + BATCH]))
-            for lo in range(0, len(frames), BATCH)
-        ]
+        [indexer.pooled(frames[lo : lo + BATCH]) for lo in range(0, len(frames), BATCH)]
     )
-    ref = indexer.background.remove(indexer.pooled(reference))
+    ref = indexer.pooled(reference)[0]
     detector = replace(indexer.detector, shape=indexer.refine_shape)
-    result = hrebsd(
+    seed = None
+    if rotations is not None:
+        seed = reference_fit.seed_from_orientations(
+            rotations, reference_rotation, symmetry, detector
+        )
+    rows, cols = indexer.refine_shape
+    pyramid = tuple(
+        f
+        for f in reference_fit.PYRAMID
+        if f == 1 or (rows % f == 0 and cols % f == 0 and min(rows, cols) // f >= COARSEST_SIDE)
+    )
+    fit = reference_fit.fit_reference(
         test,
         ref,
         detector,
-        roi_size=indexer.refine_shape[0] // 4,
-        grid=grid,
-        n_passes=n_passes,
-        batch=BATCH,
+        pattern_centers,
+        reference_center,
+        seed=seed,
+        pyramid=pyramid,
+        device=indexer.device,
     )
-    _, strain, rotation = result.to_sample(detector)
-    vector = torch.stack([rotation[:, 2, 1], rotation[:, 0, 2], rotation[:, 1, 0]], dim=-1)
-    return strain, vector, result.residual
+    return fit.strain, fit.rotation_vector, fit.score
