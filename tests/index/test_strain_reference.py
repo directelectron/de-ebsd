@@ -215,3 +215,96 @@ def test_a_seed_without_the_reference_orientation_is_refused(master, detector):
     reference = StrainReference((4 + _render(master, detector)).float(), detector)
     with pytest.raises(ValueError, match="rotation and symmetry"):
         reference.fit(torch.ones(1, SIDE, SIDE), rotations=np.eye(3)[None])
+
+
+def _turned(deg, axis=(0.3, -0.8, 0.5)):
+    """An orientation (sample to crystal) turned *deg* from the identity."""
+    return Rotation.from_rotvec(
+        np.deg2rad(deg) * np.asarray(axis) / np.linalg.norm(axis)
+    ).as_matrix()
+
+
+def test_the_grain_is_the_references_phase_within_its_turn(master, detector):
+    reference = StrainReference(
+        (4 + _render(master, detector)).float(),
+        detector,
+        rotation=np.eye(3),
+        symmetry=np.eye(3)[None],
+        phase=1,
+    )
+    rotations = np.stack(
+        [np.eye(3), _turned(1.0), _turned(1.0), _turned(2.0), np.full((3, 3), np.nan)]
+    )
+    inside = reference.in_grain([1, 1, 0, 1, 1], rotations)
+    np.testing.assert_array_equal(inside, [True, True, False, False, False])
+    np.testing.assert_array_equal(
+        reference.in_grain([1, 1, 0, 1, 1], rotations, grain_deg=2.5),
+        [True, True, False, True, False],
+    )
+
+
+def test_points_outside_the_grain_are_nan_and_the_rest_are_fitted(master, detector):
+    """A batch of four, two outside the grain: those two are NaN, score too,
+    and the two inside come back as :meth:`fit` gives them alone."""
+    f = torch.eye(3, dtype=DT) + 2e-3 * _BETA
+    reference = StrainReference(
+        (4 + _render(master, detector)).float(),
+        detector,
+        rotation=np.eye(3),
+        symmetry=np.eye(3)[None],
+        phase=0,
+    )
+    test = (4 + _render(master, detector, f)).float()
+    frames = torch.stack([test, test, test, test])
+    rotations = np.stack([np.eye(3), _turned(5.0), np.eye(3), np.eye(3)])
+    found = reference.fit_grain(frames, [0, 0, 1, 0], rotations)
+    assert torch.isnan(found.strain[1]).all() and torch.isnan(found.strain[2]).all()
+    assert torch.isnan(found.score[[1, 2]]).all()
+    alone = reference.fit(test[None], rotations=np.eye(3)[None])
+    for row in (0, 3):
+        assert (found.strain[row] - alone.strain[0]).abs().max() < 1e-6
+        assert found.score[row] > 0.9
+
+
+def test_a_saved_reference_fits_as_the_one_it_was_saved_from(master, detector, tmp_path):
+    f = torch.eye(3, dtype=DT) + 2e-3 * _BETA
+    test = (4 + _render(master, detector, f)).float()[None]
+    reference = StrainReference(
+        (4 + _render(master, detector)).float(),
+        detector,
+        rotation=np.eye(3),
+        symmetry=np.eye(3)[None],
+        phase=0,
+    )
+    path = tmp_path / "reference.npz"
+    reference.save(path, point=[3, 4], frames=25)
+    loaded, about = StrainReference.load(path)
+    assert about == {"point": [3, 4], "frames": 25}
+    assert loaded.shape == reference.shape and loaded.phase == 0
+    assert loaded.detector == reference.detector
+    np.testing.assert_array_equal(loaded.pattern, reference.pattern)
+    np.testing.assert_array_equal(loaded.rotation, reference.rotation)
+    a = reference.fit(test, rotations=np.eye(3)[None]).strain
+    b = loaded.fit(test, rotations=np.eye(3)[None]).strain
+    assert torch.equal(a, b)
+
+
+def test_the_fixed_pattern_is_the_pixel_pattern_every_frame_shares(master, detector):
+    """Frames with their own bands and noise share one pixel pattern: it comes
+    back, and dividing it out leaves frames that share none."""
+    rng = np.random.default_rng(5)
+    shared = torch.as_tensor(0.05 * rng.standard_normal((SIDE, SIDE)), dtype=torch.float32)
+    frames = []
+    for k in range(32):
+        turn = _rotation([0.1 * k, 1.0, 0.2], np.deg2rad(0.5 * k))
+        clean = (4 + _render(master, detector, turn)).float()
+        frames.append(torch.poisson(clean * 200) / 200 * (1 + shared))
+    frames = torch.stack(frames)
+    found = reference_module.fixed_pattern(frames)
+    assert found.shape == (SIDE, SIDE)
+    assert np.corrcoef(found.ravel(), shared.numpy().ravel())[0, 1] > 0.9
+    # as pieces, it is the same mean
+    pieces = reference_module.fixed_pattern(iter([frames[:10], frames[10:]]))
+    np.testing.assert_allclose(pieces, found, atol=1e-6)
+    left = reference_module.fixed_pattern(frames / (1 + torch.as_tensor(found)))
+    assert np.abs(np.corrcoef(left.ravel(), shared.numpy().ravel())[0, 1]) < 0.3

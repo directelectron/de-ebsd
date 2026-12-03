@@ -1,0 +1,1 @@
+:func:`~de_ebsd.index.live.reference.fixed_pattern` estimates a camera's fixed pixel pattern from frames read a piece at a time; dividing it out lifted a Si indent's far-field strain by about 30%, which it had pulled toward zero.
