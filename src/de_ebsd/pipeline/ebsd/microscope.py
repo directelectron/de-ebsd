@@ -32,6 +32,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from de_ebsd.io.hyperspy import microscope_of
+
 MICROSCOPES = ("SEM", "TEM")
 
 
@@ -94,18 +96,6 @@ class Setup:
     @property
     def fields(self) -> tuple[Field, ...]:
         return FIELDS[self.microscope]
-
-
-def microscope_of(signal) -> str:
-    """SEM for an EBSD scan or a signal with SEM metadata, else TEM."""
-    try:
-        if "EBSD" in str(getattr(signal, "_signal_type", "") or "").upper():
-            return "SEM"
-        if signal.metadata.has_item("Acquisition_instrument.SEM"):
-            return "SEM"
-    except Exception:
-        pass
-    return "TEM"
 
 
 def recorded_detector(signal) -> dict:

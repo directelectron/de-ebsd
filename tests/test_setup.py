@@ -120,6 +120,18 @@ def test_the_microscope_is_read_off_the_signal(hs):
     assert microscope_of(hs.signals.Signal2D(np.zeros((8, 8)))) == "TEM"
 
 
+def test_an_ebsd_scan_loaded_as_a_plain_signal_is_an_sem_one(hs):
+    """Without kikuchipy an EBSD scan loads as a ``Signal2D``: only its metadata
+    still records the signal type."""
+    from de_ebsd.io.hyperspy import microscope_of
+    from de_ebsd.pipeline.ebsd import microscope
+
+    plain = hs.signals.Signal2D(np.zeros((2, 2, 8, 8)))
+    plain.metadata.set_item("Signal.signal_type", "EBSD")
+    assert microscope_of(plain) == "SEM"
+    assert microscope.microscope_of is microscope_of
+
+
 def test_values_come_from_metadata_in_de_ebsds_units_and_say_so(hs):
     from de_ebsd.io.hyperspy import read_setup
 
