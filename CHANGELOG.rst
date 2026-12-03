@@ -9,6 +9,39 @@ time by `towncrier <https://towncrier.readthedocs.io/>`_ — see
 
 .. towncrier release notes start
 
+0.8.2 (2026-12-03)
+==================
+
+API and Behaviour Changes
+-------------------------
+
+- ``DynamicalIndexer.strain_from_reference`` returned ``(strain, rotation_vector, score)`` as float32 arrays instead of the strain alone, took a strain reference in place of a frame, and took each frame's ``pattern_centers``.
+- ``strain_from_reference`` fitted the whole pattern instead of cross-correlating regions, took the points' and the reference's orientations to seed each fit, and returned the fit's correlation in place of the residual as its third value.
+
+
+New Features
+------------
+
+- :class:`~de_ebsd.index.live.reference.StrainReference` fitted a scan's patterns against a real reference live, on the fused CUDA kernel, each at its own pattern center: built once before the scan (``LiveIndexer.strain_reference``, ``DynamicalIndexer.strain_reference``), it fitted 1024 x 1024 patterns at about 20 ms each on a 15 kV Si indent.
+- :func:`~de_ebsd.index.fit_reference` measured the strain against a real reference pattern by fitting the whole pattern, seeded from the indexed orientations: on synthetic patterns a 2e-3 strain came back within 2e-4 at up to 5 degrees from the reference, where the region cross-correlation was off by 1.6e-3 at half a degree.
+- :func:`~de_ebsd.index.live.reference.fixed_pattern` estimates a camera's fixed pixel pattern from frames read a piece at a time; dividing it out lifted a Si indent's far-field strain by about 30%, which it had pulled toward zero.
+- :meth:`StrainReference.fit_grain <de_ebsd.index.live.reference.StrainReference.fit_grain>` fits only the points of the reference's phase within ``GRAIN_DEG`` (1.5 degrees) of its orientation and returns NaN for the rest, and a reference can be kept with :meth:`~de_ebsd.index.live.reference.StrainReference.save` and built again with :meth:`~de_ebsd.index.live.reference.StrainReference.load`.
+
+
+Bug Fixes
+---------
+
+- :class:`~de_ebsd.index.live.reference.StrainReference` fitted each pattern at 256, 512 and then its full size, each from the last, with a line search until the fit converged: on a 10 kV Si/SiGe layer at 1024 a fit from the identity had stopped at a lower score (the layer at 0.52-0.63% where it is 0.79%), and a fixed number of passes had stopped up to 6.5e-4 short of the converged strain.
+- An EBSD scan loaded without kikuchipy, which arrives as a plain ``Signal2D`` whose metadata still records the signal type, is now read as an SEM scan by ``microscope_of`` in both ``de_ebsd.io.hyperspy`` and ``de_ebsd.pipeline.ebsd.microscope``, which are now one function.
+- The simulated-strain fit (``index_with_strain``) took a line search over its Gauss-Newton steps and stopped when it converged: on the SiGe layer it had read 0.657% where the converged fit reads 0.773%, now at about the time its ten fixed passes took.
+
+
+Performance
+-----------
+
+- The live strain fits read their texture through a CUDA texture object instead of a flat array, and the reference fit took a parabola line search and a convergence tolerance: a 1024 x 1024 pattern was fitted against a reference in 4 ms on a TITAN X (Pascal), from about 20 ms, with the same strains.
+
+
 0.8.1 (2026-11-22)
 ==================
 

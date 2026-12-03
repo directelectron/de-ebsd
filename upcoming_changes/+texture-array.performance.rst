@@ -1,1 +1,0 @@
-The live strain fits read their texture through a CUDA texture object instead of a flat array, and the reference fit took a parabola line search and a convergence tolerance: a 1024 x 1024 pattern was fitted against a reference in 4 ms on a TITAN X (Pascal), from about 20 ms, with the same strains.
