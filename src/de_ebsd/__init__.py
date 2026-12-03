@@ -40,7 +40,7 @@ from de_ebsd.sim import (
     TEMDetector,
 )
 
-__version__ = "0.8.1"
+__version__ = "0.8.2"
 
 __all__ = [
     "AtomSite",

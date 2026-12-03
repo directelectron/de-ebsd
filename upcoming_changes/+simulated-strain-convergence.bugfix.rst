@@ -1,1 +1,0 @@
-The simulated-strain fit (``index_with_strain``) took a line search over its Gauss-Newton steps and stopped when it converged: on the SiGe layer it had read 0.657% where the converged fit reads 0.773%, now at about the time its ten fixed passes took.
