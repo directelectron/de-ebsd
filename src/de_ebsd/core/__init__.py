@@ -5,11 +5,8 @@ from de_ebsd.core.constants import (
     interaction_constant,
     relativistic_correction,
 )
-from de_ebsd.core.geometry import (
-    pattern_center_after_move,
-    sample_to_detector_matrix,
-    sample_to_detector_tensor,
-)
+from de_ebsd.core.detector_move import pattern_center_after_move
+from de_ebsd.core.geometry import sample_to_detector_matrix, sample_to_detector_tensor
 from de_ebsd.core.lambert import master_pattern_grid, sphere_to_square, square_to_sphere
 from de_ebsd.core.rotation import quaternion_to_matrix, rotate_vectors
 
